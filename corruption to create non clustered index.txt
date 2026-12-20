@@ -1,0 +1,44 @@
+--create a table in any database and populate with the below data
+
+create  table index10 ( ID int, firstname varchar(100), secondname varchar(100), city varchar(100)) 
+GO
+
+INSERT INTO index10 (ID, firstname, secondname, city)
+SELECT TOP 1000000 
+    ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS ID,
+    'Bob' AS firstname,
+    CASE 
+        WHEN ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) % 2 = 1 THEN 'Smith'
+        ELSE 'Brown' 
+    END AS secondname,
+    CASE 
+        WHEN ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) % 1000 = 1 THEN 'Las Vegas'
+        WHEN ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) % 10 = 1 THEN 'New York'
+        WHEN ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) % 10 = 5 THEN 'San Marino'
+        WHEN ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) % 10 = 3 THEN 'Los Angeles'
+        ELSE 'Houston' 
+    END AS city
+FROM sys.objects a
+CROSS JOIN sys.objects b
+CROSS JOIN sys.objects c;
+
+create index ix_test on index10(id)
+
+--get one of the index page by using the below cmd
+
+DBCC IND('testpartition','index10',2)
+GO
+
+--We can use dbdd writepage the first parameter is dbname and second one is file id and the 3rd one is pageno what you get from dbcc ind 
+--u don't need to change other paramters
+
+ALTER DATABASE [testpartition] SET SINGLE_USER with rollback immediate
+GO
+DBCC WRITEPAGE (N'testpartition', 1, 311250, 134, 1, 0x64);
+DBCC WRITEPAGE (N'testpartition', 1, 311250, 196, 1, 0x70);
+DBCC WRITEPAGE (N'testpartition', 1, 311250, 2396, 1, 0x74);
+DBCC WRITEPAGE (N'testpartition', 1, 311250, 2698, 1, 0x74);
+DBCC WRITEPAGE (N'testpartition', 1, 311250, 2748, 1, 0x70);
+GO
+ALTER DATABASE [testpartition] SET MULTI_USER;
+GO

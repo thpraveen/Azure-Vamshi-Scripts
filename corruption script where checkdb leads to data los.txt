@@ -1,0 +1,181 @@
+
+
+
+/*---------------------------------------------------------------
+ SECTION 1: Create database and data
+ 800 rows x ~1000 bytes = about 8 rows per page, ~100 leaf pages
+---------------------------------------------------------------*/
+USE master;
+GO
+IF DB_ID('CorruptDemo') IS NOT NULL
+BEGIN
+    ALTER DATABASE CorruptDemo SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE CorruptDemo;
+END
+GO
+CREATE DATABASE CorruptDemo;
+GO
+ALTER DATABASE CorruptDemo SET RECOVERY FULL;
+ALTER DATABASE CorruptDemo SET PAGE_VERIFY CHECKSUM;   -- default, set explicitly
+GO
+USE CorruptDemo;
+GO
+CREATE TABLE dbo.Orders
+(
+    OrderID  INT        NOT NULL CONSTRAINT PK_Orders PRIMARY KEY CLUSTERED,
+    Customer CHAR(20)   NOT NULL,
+    Filler   CHAR(1000) NOT NULL
+);
+
+INSERT INTO dbo.Orders (OrderID, Customer, Filler)
+SELECT TOP (800)
+       ROW_NUMBER() OVER (ORDER BY (SELECT NULL)),
+       'Customer' + CAST(ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) % 50 AS VARCHAR(10)),
+       REPLICATE('x', 1000)
+FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+
+SELECT COUNT(*) AS rows_before FROM dbo.Orders;        -- 800
+GO
+
+
+/*---------------------------------------------------------------
+ SECTION 2: Take a good backup (this is your real recovery path)
+---------------------------------------------------------------*/
+BACKUP DATABASE CorruptDemo
+TO DISK = N'C:\Temp\CorruptDemo1.bak'                   -- <-- change path
+WITH INIT, CHECKSUM, STATS = 25;
+GO
+
+
+/*---------------------------------------------------------------
+ SECTION 3: Pick a clustered-index leaf page and record which
+            rows live on it (these are the rows that will be lost)
+---------------------------------------------------------------*/
+USE CorruptDemo;
+GO
+DROP TABLE IF EXISTS tempdb.dbo.DemoState;
+DROP TABLE IF EXISTS tempdb.dbo.OrderIdsBefore;
+
+DECLARE @page INT;
+
+SELECT @page = allocated_page_page_id
+FROM sys.dm_db_database_page_allocations
+        (DB_ID('CorruptDemo'), OBJECT_ID('dbo.Orders'), 1, NULL, 'DETAILED')
+WHERE page_type_desc = 'DATA_PAGE'
+  AND is_allocated   = 1
+  AND page_level     = 0                               -- leaf level of the clustered index
+ORDER BY allocated_page_page_id
+OFFSET 10 ROWS FETCH NEXT 1 ROWS ONLY;
+
+SELECT @page AS PageId INTO tempdb.dbo.DemoState;
+SELECT OrderID  INTO tempdb.dbo.OrderIdsBefore FROM dbo.Orders;
+
+SELECT @page          AS corrupt_page_id,
+       COUNT(*)       AS rows_on_that_page,
+       MIN(OrderID)   AS min_order_id,
+       MAX(OrderID)   AS max_order_id
+FROM dbo.Orders
+WHERE sys.fn_PhysLocFormatter(%%physloc%%) LIKE '(1:' + CAST(@page AS VARCHAR(10)) + ':%';
+GO
+
+
+/*---------------------------------------------------------------
+ SECTION 4: Corrupt that page directly on disk
+            (bypasses the buffer pool, so the checksum becomes invalid)
+---------------------------------------------------------------*/
+USE master;
+GO
+DECLARE @page INT = (SELECT PageId FROM tempdb.dbo.DemoState);
+DECLARE @sql  NVARCHAR(400);
+
+ALTER DATABASE CorruptDemo SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+
+SET @sql = N'DBCC WRITEPAGE (N''CorruptDemo'', 1, ' + CAST(@page AS NVARCHAR(10))
+         + N', 200, 4, 0xDEADBEEF, 1);';              -- 4 garbage bytes inside the row area
+EXEC (@sql);
+
+ALTER DATABASE CorruptDemo SET MULTI_USER;
+
+-- Cycle the database so the bad page is re-read from disk
+ALTER DATABASE CorruptDemo SET OFFLINE WITH ROLLBACK IMMEDIATE;
+ALTER DATABASE CorruptDemo SET ONLINE;
+GO
+
+
+/*---------------------------------------------------------------
+ SECTION 5: Detect the corruption
+---------------------------------------------------------------*/
+-- Expect an I/O error (Msg 824, checksum / logical consistency) once the damaged page is read
+SELECT COUNT(*) FROM CorruptDemo.dbo.Orders;
+GO
+
+-- Expect Msg 8939/8928-style errors for page (1:<page>) and a message that
+-- "repair_allow_data_loss is the minimum repair level"
+DBCC CHECKDB (N'CorruptDemo') WITH NO_INFOMSGS, ALL_ERRORMSGS;
+GO
+
+-- Also visible here after the failed read
+SELECT * FROM msdb.dbo.suspect_pages;
+GO
+
+
+/*---------------------------------------------------------------
+ SECTION 6: Repair with REPAIR_ALLOW_DATA_LOSS (last resort!)
+            The damaged page is deallocated, so its rows are gone.
+---------------------------------------------------------------*/
+ALTER DATABASE CorruptDemo SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+
+DBCC CHECKDB (N'CorruptDemo', REPAIR_ALLOW_DATA_LOSS) WITH NO_INFOMSGS;
+DBCC CHECKDB (N'CorruptDemo', REPAIR_REBUILD) WITH NO_INFOMSGS;
+-- Look for: "The page (1:<page>) has been deallocated from object ID ..."
+
+ALTER DATABASE CorruptDemo SET MULTI_USER;
+GO
+
+-- Should now be clean
+DBCC CHECKDB (N'CorruptDemo') WITH NO_INFOMSGS;
+GO
+
+
+/*---------------------------------------------------------------
+ SECTION 7: Prove the data loss
+---------------------------------------------------------------*/
+USE CorruptDemo;
+GO
+SELECT COUNT(*) AS rows_after FROM dbo.Orders;         -- fewer than 800
+
+SELECT b.OrderID AS lost_order_id
+FROM tempdb.dbo.OrderIdsBefore b
+WHERE NOT EXISTS (SELECT 1 FROM dbo.Orders o WHERE o.OrderID = b.OrderID)
+ORDER BY b.OrderID;
+
+-- Repair does not check constraints, so run this after any repair
+DBCC CHECKCONSTRAINTS WITH ALL_CONSTRAINTS;
+GO
+
+
+/*---------------------------------------------------------------
+ SECTION 8: The right way to recover: restore from backup
+---------------------------------------------------------------*/
+USE master;
+GO
+ALTER DATABASE CorruptDemo SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+
+RESTORE DATABASE CorruptDemo
+FROM DISK = N'C:\Temp\CorruptDemo.bak'                 -- <-- same path as section 2
+WITH REPLACE, RECOVERY, STATS = 25;
+
+ALTER DATABASE CorruptDemo SET MULTI_USER;
+GO
+
+SELECT COUNT(*) AS rows_after_restore FROM CorruptDemo.dbo.Orders;   -- 800 again
+GO
+
+
+/*---------------------------------------------------------------
+ CLEANUP
+---------------------------------------------------------------*/
+ USE master;
+ ALTER DATABASE CorruptDemo SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+ DROP DATABASE CorruptDemo;
+ DROP TABLE IF EXISTS tempdb.dbo.DemoState, tempdb.dbo.OrderIdsBefore;

@@ -1,0 +1,32 @@
+;WITH SampleBounds AS (
+    SELECT
+        session_id,
+        transaction_begin_time,
+        date_time,
+        statement_text,
+        database_transaction_log_MB_used,
+        FIRST_VALUE(database_transaction_log_MB_used) OVER (
+            PARTITION BY session_id, transaction_begin_time
+            ORDER BY date_time ASC
+        ) AS Start_MB,
+        LAST_VALUE(database_transaction_log_MB_used) OVER (
+            PARTITION BY session_id, transaction_begin_time
+            ORDER BY date_time ASC
+            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+        ) AS End_MB,
+        MIN(date_time) OVER (PARTITION BY session_id, transaction_begin_time) AS Start_Time,
+        MAX(date_time) OVER (PARTITION BY session_id, transaction_begin_time) AS End_Time
+    FROM tlog_usage_monitor
+)
+SELECT DISTINCT
+    session_id,
+    transaction_begin_time,
+    Start_Time,
+    End_Time,
+    DATEDIFF(SECOND, Start_Time, End_Time) AS Duration_Seconds,
+    Start_MB,
+    End_MB,
+    End_MB - Start_MB AS Log_Growth_MB
+FROM SampleBounds
+WHERE session_id = 68 and End_MB - Start_MB<>0.00
+ORDER BY Start_Time;

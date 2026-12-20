@@ -1,0 +1,409 @@
+<#
+
+.SYNOPSIS
+
+    Consolidated AlwaysOn Availability Group Backup Status Report.
+
+.DESCRIPTION
+
+    Queries multiple SQL Server replicas simultaneously, aggregates local
+
+    msdb backup history, pairs them strictly by AG and DB Name, displays console results,
+
+    and safely exports active warning exceptions directly to a local HTML report file.
+
+#>
+
+ 
+
+# --- CONFIGURATION ---
+
+$Replicas = @(
+
+
+
+)
+
+$DaysThreshold = 1                        # Maximum allowed days since last full backup
+
+ 
+
+# Define where you want the HTML report file saved on disk
+
+$HtmlOutputFile = "C:\Scripts\Backup_Warnings_Report.html"
+
+ 
+
+$SmtpServer  = "XXXXX"       
+
+$SmtpPort    = 25                            
+
+$EmailFrom   = "XXXXX"
+
+$EmailTo     = "InternationalSQLServerRequests@sedgwick.com"
+
+$EmailSubject= "ALERT: SQL Server Backup Violations Detected"
+
+# ---------------------
+
+ 
+
+# T-SQL Query to pull local history from each instance
+
+$SqlQuery = @"
+
+SET NOCOUNT ON;
+
+SELECT
+
+    CAST(SERVERPROPERTY('ServerName') AS VARCHAR(50)) AS [ReplicaName],
+
+    d.name AS [DatabaseName],
+
+    COALESCE(ag.name, 'Standalone / System') AS [AvailabilityGroup],
+
+    d.state_desc AS [DatabaseState],
+
+    MAX(CASE WHEN b.type = 'D' THEN b.backup_finish_date END) AS [LastFullBackupDate],
+
+    MAX(CASE WHEN b.type = 'L' THEN b.backup_finish_date END) AS [LastLogBackupDate]
+
+FROM sys.databases d
+
+LEFT JOIN sys.availability_replicas ar ON d.replica_id = ar.replica_id
+
+LEFT JOIN sys.availability_groups ag ON ar.group_id = ag.group_id
+
+LEFT JOIN msdb.dbo.backupset b ON d.name = b.database_name
+
+WHERE d.name not in ('master','model','msdb','tempdb','dbutils')
+
+GROUP BY d.name, ag.name, d.state_desc;
+
+"@
+
+ 
+
+$RawResults = [System.Collections.Generic.List[PSCustomObject]]::new()
+
+Write-Host "Gathering msdb backup history from replicas..." -ForegroundColor Cyan
+
+ 
+
+# Query nodes sequentially using sanitized loop strings
+
+foreach ($Replica in $Replicas) {
+
+    try {
+
+        Write-Host "Connecting to $Replica..." -ForegroundColor Gray
+
+        $CleanServer = $Replica.Trim()
+
+        $Data = Invoke-Sqlcmd -ServerInstance $CleanServer -Query $SqlQuery -ErrorAction Stop -ConnectionTimeout 15
+
+        foreach ($Row in $Data) {
+
+            $RawResults.Add([PSCustomObject]@{
+
+                ReplicaName        = $Row.ReplicaName
+
+                DatabaseName       = $Row.DatabaseName
+
+                AvailabilityGroup  = $Row.AvailabilityGroup
+
+                DatabaseState      = $Row.DatabaseState
+
+                LastFullBackupDate = $Row.LastFullBackupDate
+
+                LastLogBackupDate  = $Row.LastLogBackupDate
+
+            })
+
+        }
+
+    }
+
+    catch {
+
+        Write-Warning "Failed to connect to replica $Replica : $_"
+
+    }
+
+}
+
+ 
+
+if ($RawResults.Count -eq 0) {
+
+    Write-Error "No data collected. Verify network routing, permissions, and instance names."
+
+    Exit
+
+}
+
+ 
+
+Write-Host "Analyzing cross-replica backup history..." -ForegroundColor Cyan
+
+ 
+
+# Group by a case-insensitive combined string to prevent string mismatches from separating your nodes
+
+$GroupedDatabases = $RawResults | Group-Object -Property { ($_.AvailabilityGroup + "_" + $_.DatabaseName).ToLower().Trim() }
+
+ 
+
+$ConsolidatedReport = [System.Collections.Generic.List[PSCustomObject]]::new()
+
+ 
+
+# --- CONFIGURATION THRESHOLDS ---
+
+$FullDaysThreshold = 7
+
+$LogHoursThreshold = 6
+
+ 
+
+$FullThresholdDate = (Get-Date).AddDays(-$FullDaysThreshold)
+
+$LogThresholdDate  = (Get-Date).AddHours(-$LogHoursThreshold)
+
+# ------------------------------------
+
+ 
+
+# Evaluate cross-node history
+
+foreach ($Group in $GroupedDatabases) {
+
+   
+
+    # 1. Process Global Full Backup - Sort descending and pick the newest valid timestamp
+
+    $FullRows = $Group.Group | Where-Object { $null -ne $_.LastFullBackupDate -and !([string]::IsNullOrEmpty($_.LastFullBackupDate)) -and $_.LastFullBackupDate -notlike "*DBNull*" } | Sort-Object LastFullBackupDate -Descending
+
+    $FirstFull = $FullRows | Select-Object -First 1
+
+    $GlobalLatestFull = if ($null -ne $FirstFull) { [DateTime]$FirstFull.LastFullBackupDate } else { $null }
+
+    $FullReplica      = if ($null -ne $FirstFull) { $FirstFull.ReplicaName } else { "N/A" }
+
+ 
+
+    # 2. Process Global Log Backup - Sort descending and pick the newest valid timestamp
+
+    $LogRows = $Group.Group | Where-Object { $null -ne $_.LastLogBackupDate -and !([string]::IsNullOrEmpty($_.LastLogBackupDate)) -and $_.LastLogBackupDate -notlike "*DBNull*" } | Sort-Object LastLogBackupDate -Descending
+
+    $FirstLog = $LogRows | Select-Object -First 1
+
+    $GlobalLatestLog = if ($null -ne $FirstLog) { [DateTime]$FirstLog.LastLogBackupDate } else { $null }
+
+    $LogReplica      = if ($null -ne $FirstLog) { $FirstLog.ReplicaName } else { "N/A" }
+
+   
+
+    $FirstEntry = $Group.Group | Select-Object -First 1
+
+    $DbName     = $FirstEntry.DatabaseName
+
+    $AgCluster  = $FirstEntry.AvailabilityGroup
+
+   
+
+    $Status = "Healthy"
+
+ 
+
+    # Evaluate FULL Backup Thresholds
+
+    if ($null -eq $GlobalLatestFull) {
+
+        $Status = "CRITICAL: NO FULL BACKUP HISTORY"
+
+    } elseif ($GlobalLatestFull -lt $FullThresholdDate) {
+
+        $Status = "WARNING: No Full Backup in Last $FullDaysThreshold Days"
+
+    }
+
+ 
+
+    # Evaluate LOG Backup Thresholds
+
+    if ($Status -eq "Healthy" -or $Status -like "WARNING*") {
+
+        if ($null -eq $GlobalLatestLog) {
+
+            $Status = if ($Status -like "WARNING*") { "$Status + NO LOG HISTORY" } else { "WARNING: NO LOG BACKUP HISTORY" }
+
+        } elseif ($GlobalLatestLog -lt $LogThresholdDate) {
+
+            $Status = if ($Status -like "WARNING*") { "$Status + Log Backup Delayed" } else { "WARNING: Log Backup Older Than $LogHoursThreshold Hours" }
+
+        }
+
+    }
+
+ 
+
+    # Safe formatting using the PowerShell format (-f) operator
+
+    $FullBackupDisplay = if ($null -eq $GlobalLatestFull) { "NEVER" } else { "{0:yyyy-MM-dd HH:mm:ss}" -f $GlobalLatestFull }
+
+    $LogBackupDisplay  = if ($null -eq $GlobalLatestLog) { "NEVER" } else { "{0:yyyy-MM-dd HH:mm:ss}" -f $GlobalLatestLog }
+
+ 
+
+    $ConsolidatedReport.Add([PSCustomObject]@{
+
+        "Database Name"      = $DbName
+
+        "Availability Group" = $AgCluster
+
+        "Global Last Full"   = "$FullBackupDisplay ($FullReplica)"
+
+        "Global Last Log"    = "$LogBackupDisplay ($LogReplica)"
+
+        "Overall Status"     = $Status
+
+    })
+
+}
+
+ 
+
+# --- TERMINAL REPORT DISPLAY ---
+
+# Filter out everything that is 'Healthy', leaving only WARNING or CRITICAL statuses
+
+$AlertReport = $ConsolidatedReport | Where-Object { $_."Overall Status" -ne "Healthy" }
+
+ 
+
+if ($AlertReport.Count -gt 0) {
+
+    Write-Host "`n================= ACTIVE BACKUP WARNING / CRITICAL ALERTS =================" -ForegroundColor Red
+
+    $AlertReport | Sort-Object "Overall Status" -Descending | Format-Table -AutoSize
+
+} else {
+
+    Write-Host "`n[✓] All databases match backup SLA specifications. Zero backup alerts found." -ForegroundColor Green
+
+}
+
+ 
+
+# ==================== NATIVE HTML RENDERING ENGINE ====================
+
+if ($null -ne $HtmlOutputFile -and !([string]::IsNullOrEmpty($HtmlOutputFile))) {
+
+    if ($AlertReport.Count -gt 0) {
+
+        Write-Host "Generating HTML report using native cmdlet..." -ForegroundColor Cyan
+
+ 
+
+        # Embedded Clean Modern Style CSS
+
+        $Style = "<style>body{font-family:Calibri,sans-serif;font-size:11pt;padding:20px;background-color:#fafafa;}h2{color:#333;margin-bottom:5px;font-size:16pt;}p{color:#666;margin-top:0;margin-bottom:25px;}table{border-collapse:collapse;width:100%;max-width:1200px;background-color:white;box-shadow:0 1px 4px rgba(0,0,0,0.1);border-radius:4px;}th{background-color:#d9534f;color:white;padding:12px 10px;text-align:left;font-weight:bold;border:1px solid #ddd;}td{padding:10px;border:1px solid #ddd;color:#333;vertical-align:top;font-size:10.5pt;}tr:nth-child(even){background-color:#f9f9f9;}tr:hover{background-color:#f1f1f1;}</style>"
+
+        $PreBody = "<h2>SQL Server Availability Group Backup Exceptions Report</h2><p>Generated on: $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) | Total Exceptions: $($AlertReport.Count)</p>"
+
+        $PostBody = "<br><div style='font-size:9pt;color:#777;border-top:1px solid #ddd;padding-top:10px;'>Report generated dynamically via infrastructure backup health task runner.</div>"
+
+ 
+
+        # Ensure the target folder exists on the machine
+
+        $TargetDir = Split-Path -Path $HtmlOutputFile
+
+        if (!(Test-Path -Path $TargetDir)) { New-Item -ItemType Directory -Path $TargetDir | Out-Null }
+
+ 
+
+        # Render HTML document without long string literals
+
+        $AlertReport | Sort-Object "Overall Status" -Descending | ConvertTo-Html -Head $Style -Body $PreBody -PostContent $PostBody | Out-File -FilePath $HtmlOutputFile -Encoding UTF8 -Force
+
+       
+
+        Write-Host "[✓] HTML file safely created at: $HtmlOutputFile" -ForegroundColor Green
+
+    }
+
+    else {
+
+        if (Test-Path -Path $HtmlOutputFile -ErrorAction SilentlyContinue) {
+
+            Remove-Item -Path $HtmlOutputFile -Force -ErrorAction SilentlyContinue
+
+            Write-Host "[✓] Backup environment healthy. Old exception report file cleaned up." -ForegroundColor Gray
+
+        }
+
+    }
+
+}
+
+if (Test-Path -Path $HtmlOutputFile) {
+
+    try {
+
+        Write-Host "Active backup warnings found. Extracting HTML content..." -ForegroundColor Cyan
+
+       
+
+        # Read the generated HTML report content directly into the message body
+
+        $EmailBody = Get-Content -Path $HtmlOutputFile -Raw
+
+ 
+
+        Write-Host "Dispatching alert notification email to $EmailTo..." -ForegroundColor Gray
+
+       
+
+        # Send-MailMessage configured to send the clean HTML grid inline
+
+        Send-MailMessage `
+
+            -SmtpServer $SmtpServer `
+
+            -Port $SmtpPort `
+
+            -From $EmailFrom `
+
+            -To $EmailTo `
+
+            -Subject $EmailSubject `
+
+            -Body $EmailBody `
+
+            -BodyAsHtml `
+
+            -Priority High `
+
+            -ErrorAction Stop
+
+ 
+
+        Write-Host "[✓] Backup alert notification successfully delivered." -ForegroundColor Green
+
+    }
+
+    catch {
+
+        Write-Error "Failed to dispatch email alert: $_"
+
+    }
+
+}
+
+else {
+
+    Write-Host "[✓] No backup report file found. Your SQL Server fleet is 100% healthy." -ForegroundColor Green
+
+}

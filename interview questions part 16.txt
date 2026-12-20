@@ -1,0 +1,39 @@
+1) What is your take if CPU time is much higher than Duration?
+Ans: If CPU is much higher than Duration then we have a parallel plan and 
+in general tuning those queries is optional
+
+2)What is your take if duration is much higher than CPU?
+Ans: If Duration is much higher than CPU, then it might be because of Blocking or
+another contention issue. Also the query tuning should be carried out on another queries rather than query where duration is higher than CPU
+
+3) What is your take if duration and CPU is same?
+Ans: If duration & CPU are roughly equivalent, then either we have a functional serial plan or a really crappy parallel plan.
+
+4)On Standard edition what is the Max cap for SQL Server Buffer ppol Usage?
+Ans: it was 64 GB in older versions and they made 128 GB even on SQL 2022 it is same
+
+5)What if I have 192 GB of RAM on SQL standard edition? Will it be used by any other components?
+Ans: As Mentioned above for Buffer pool we can use only 128 GB of RAM however for memory grant requirement(sorts & hashes) it can be used so that the buffer pool need not to be trimmed. In simple terms we will not witnes huge amount of Stolen pages
+
+6)When we shouldn't trust task Manager when checking the memory consumption of SQL Server?
+Ans: When we enable lock pages in Memory setting SQL Server will not display its actual usage we should use either dmvs or resource monitor or perfmon. This happens because Memory allocation will be done differently.
+
+7)How will we move files from one drive to another when database is part of Always ON without suspending or removing the database
+from Always On?
+Ans: All the steps mentioned below should be done on secondary first and then we need to  failover so that primary becomes secondary.
+Note: In case if your secondary is used for reporting we should turn off that.
+1) update sql catalog on secondary using alter database modify file
+alter database test1 modify file(name='test1',filename='G:\log\test1.mdf')
+2) stop sql instance on secondary
+3) move files physically (from one drive to another say from F to G drive)
+4) start the instance
+5) Ensure SQL Server service Account has permissions
+
+8)How will you ensure Day light savings will not impact SQL Agent jobs?
+Ans: The simplest technique is if we use Universal co-ordinated Time Zone then it won't impact Agent jobs that are scheduled at 1 AM or 2 AM exactly
+
+9)How will you find out queries that consumed high Memory grants?
+Ans if Blitz tools are allowed then we can use sp_blitzcache @sortorder='Memory grants' else you can use Query store and need to go with High resource consuming queries and under that choose Metric Memory consumption in KB or else we can use DMVS
+
+10)U applied patching and post that on few servers you started facing SPN issue how will yuo troubleshoot this
+Ans: We need to check if Service account is enabled for 128 0r 256 bit encryption

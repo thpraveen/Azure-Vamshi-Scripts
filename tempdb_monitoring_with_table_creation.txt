@@ -1,0 +1,59 @@
+CREATE TABLE master.dbo.Azure_tempdb_monitoring (
+    Source NVARCHAR(50),
+    session_id INT,
+    request_id INT,
+    internal_objects_alloc_page_count_MB DECIMAL(18,2),
+    user_objects_alloc_page_count_MB DECIMAL(18,2),
+    database_id INT,
+    database_name SYSNAME,
+    query_text NVARCHAR(MAX),
+    query_plan_current XML,
+    query_plan_handle VARBINARY(64),
+    open_transactions INT,
+    login_name NVARCHAR(128),
+    program_name NVARCHAR(128),
+    host_name NVARCHAR(128),
+    start_time DATETIME,
+    status NVARCHAR(30),
+    capture_time DATETIME DEFAULT GETDATE()
+);
+
+
+
+INSERT INTO master.dbo.Azure_tempdb_monitoring
+SELECT 
+    dm_db_task_space_usage,
+    SU.session_id,
+    SU.request_id,
+    SU.internal_objects_alloc_page_count * 8 / 1024.0,
+    SU.user_objects_alloc_page_count * 8 / 1024.0,
+    S.database_id,
+    D.name,
+    SUBSTRING(
+        T.text, 
+        R.statement_start_offset / 2 + 1, 
+        (CASE 
+            WHEN R.statement_end_offset = -1 
+                THEN LEN(CONVERT(NVARCHAR(MAX), T.text)) * 2 
+            ELSE R.statement_end_offset 
+        END - R.statement_start_offset) / 2
+    ),
+    P1.query_plan,
+    P1.plan_handle,
+    S.open_transaction_count,
+    S.login_name,
+    S.program_name,
+    S.host_name,
+    R.start_time,
+    R.status,
+    GETDATE()
+FROM sys.dm_db_task_space_usage SU
+INNER JOIN sys.dm_exec_requests R 
+    ON SU.session_id = R.session_id AND SU.request_id = R.request_id
+INNER JOIN sys.dm_exec_sessions S 
+    ON R.session_id = S.session_id
+LEFT JOIN sys.databases D 
+    ON S.database_id = D.database_id
+CROSS APPLY sys.dm_exec_sql_text(R.sql_handle) T
+OUTER APPLY sys.dm_exec_query_statistics_xml(SU.session_id) AS P1
+WHERE SU.internal_objects_alloc_page_count + SU.user_objects_alloc_page_count > 0;

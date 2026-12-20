@@ -1,0 +1,258 @@
+
+Gudladona, Vamsy
+Fri, Nov 27, 7:16 PM (17 hours ago)
+to me
+
+use DBUtils
+
+ 
+
+CREATE TABLE dbo.IndexCreationAlertTracker ( Id INT IDENTITY(1,1) PRIMARY KEY, EventTime DATETIME NOT NULL, EventSequence BIGINT NOT NULL, DatabaseName SYSNAME NULL, IndexName SYSNAME NULL, LoginName SYSNAME NULL, HostName SYSNAME NULL, AlertSentDate DATETIME NOT NULL DEFAULT GETDATE() );
+
+ 
+
+CREATE INDEX IX_IndexCreationAlertTracker_Watermark ON dbo.IndexCreationAlertTracker (EventTime, EventSequence); GO
+
+ 
+
+ 
+
+SET NOCOUNT ON;
+
+ 
+
+DECLARE @TracePath NVARCHAR(500);
+
+SELECT @TracePath = CAST(value AS NVARCHAR(500))
+
+FROM sys.fn_trace_getinfo(DEFAULT)
+
+WHERE property = 2;
+
+ 
+
+-- 1. Find the high-watermark (last processed event)
+
+DECLARE @LastEventTime DATETIME;
+
+DECLARE @LastEventSequence BIGINT;
+
+ 
+
+SELECT TOP (1)
+
+    @LastEventTime = EventTime,
+
+    @LastEventSequence = EventSequence
+
+FROM dbo.IndexCreationAlertTracker
+
+ORDER BY EventTime DESC, EventSequence DESC;
+
+ 
+
+IF @LastEventTime IS NULL
+
+BEGIN
+
+    SET @LastEventTime = DATEADD(HOUR, -1, GETDATE());
+
+    SET @LastEventSequence = 0;
+
+END
+
+ 
+
+-- 2. Stage filtered index creation events
+
+DECLARE @NewIndexes TABLE (
+
+    EventTime DATETIME,
+
+    EventSequence BIGINT,
+
+    DatabaseName SYSNAME NULL,
+
+    IndexName SYSNAME NULL,
+
+    LoginName SYSNAME NULL,
+
+    HostName SYSNAME NULL,
+
+    ApplicationName NVARCHAR(256) NULL
+
+);
+
+ 
+
+INSERT INTO @NewIndexes (EventTime, EventSequence, DatabaseName, IndexName, LoginName, HostName, ApplicationName)
+
+SELECT
+
+    gt.StartTime,
+
+    gt.EventSequence,
+
+    gt.DatabaseName,
+
+    gt.ObjectName,
+
+    gt.LoginName,
+
+    gt.HostName,
+
+    gt.ApplicationName
+
+FROM sys.fn_trace_gettable(@TracePath, DEFAULT) gt
+
+WHERE gt.EventClass = 46 -- Object:Created
+
+  AND gt.ObjectType = 22601 -- Index
+
+  -- Exclude system databases
+
+  AND gt.DatabaseName NOT IN ('master', 'model', 'msdb', 'tempdb')
+
+  -- Exclude internal/auto-stats and temporary rebuild artifacts
+
+  AND gt.ObjectName NOT LIKE '\_WA\_Sys\_%' ESCAPE '\'
+
+  AND gt.ObjectName NOT LIKE 'sort\_init\_%' ESCAPE '\'
+
+And gt.LoginName not in ('CLAIMSGLOBAL\SVC-UK-DUAT-SQLDB','CLAIMSGLOBAL\SVC-UK-DUAT-SQLAGENT')
+
+ 
+
+  -- Exclude index rebuilds (where the exact same index was dropped in the same SPID within 2 seconds)
+
+  AND NOT EXISTS (
+
+      SELECT 1
+
+      FROM sys.fn_trace_gettable(@TracePath, DEFAULT) del
+
+      WHERE del.EventClass = 47 -- Object:Deleted
+
+        AND del.ObjectType = 22601 -- Index
+
+        AND del.DatabaseName = gt.DatabaseName
+
+        AND del.ObjectName = gt.ObjectName
+
+        AND del.SPID = gt.SPID
+
+        AND del.StartTime BETWEEN DATEADD(SECOND, -2, gt.StartTime) AND gt.StartTime
+
+  )
+
+  -- High-watermark check
+
+  AND (
+
+        gt.StartTime > @LastEventTime
+
+        OR (gt.StartTime = @LastEventTime AND gt.EventSequence > @LastEventSequence)
+
+      );
+
+ 
+
+-- 3. Log events and send HTML email if any new indexes were found
+
+IF EXISTS (SELECT 1 FROM @NewIndexes)
+
+BEGIN
+
+    INSERT INTO dbo.IndexCreationAlertTracker (EventTime, EventSequence, DatabaseName, IndexName, LoginName, HostName)
+
+    SELECT EventTime, EventSequence, DatabaseName, IndexName, LoginName, HostName
+
+    FROM @NewIndexes
+
+    ORDER BY EventTime ASC, EventSequence ASC;
+
+ 
+
+    DECLARE @TableRows NVARCHAR(MAX);
+
+    DECLARE @EmailBody NVARCHAR(MAX);
+
+ 
+
+    SELECT @TableRows = CAST((
+
+        SELECT
+
+            td = CONVERT(VARCHAR(19), EventTime, 120), '',
+
+            td = ISNULL(DatabaseName, 'N/A'), '',
+
+            td = ISNULL(IndexName, 'N/A'), '',
+
+            td = ISNULL(LoginName, 'N/A'), '',
+
+            td = ISNULL(HostName, 'N/A'), '',
+
+            td = ISNULL(ApplicationName, 'N/A')
+
+        FROM @NewIndexes
+
+        ORDER BY EventTime ASC, EventSequence ASC
+
+        FOR XML PATH('tr'), TYPE
+
+    ) AS NVARCHAR(MAX));
+
+ 
+
+    SET @EmailBody =
+
+        N'<html><head><style>' +
+
+        N'body { font-family: Segoe UI, Arial, sans-serif; font-size: 13px; color: #333; }' +
+
+        N'table { border-collapse: collapse; width: 100%; margin-top: 12px; }' +
+
+        N'th { background-color: #005a9e; color: #ffffff; text-align: left; padding: 8px 10px; border: 1px solid #ddd; }' +
+
+        N'td { padding: 8px 10px; border: 1px solid #ddd; }' +
+
+        N'tr:nth-child(even) { background-color: #f9f9f9; }' +
+
+        N'</style></head><body>' +
+
+        N'<p>New index creation detected on <strong>' + @@SERVERNAME + N'</strong>:</p>' +
+
+        N'<table><tr>' +
+
+        N'<th>Creation Time</th>' +
+
+        N'<th>Database</th>' +
+
+        N'<th>Index Name</th>' +
+
+        N'<th>Login Name</th>' +
+
+        N'<th>Host Name</th>' +
+
+        N'<th>Application</th>' +
+
+        N'</tr>' + @TableRows + N'</table>' +
+
+        N'</body></html>';
+
+ 
+
+    EXEC msdb.dbo.sp_send_dbmail
+
+        @profile_name = 'XXXXX', -- Replace with your Database Mail profile
+
+        @recipients = 'XXXXXXX', -- Replace with your email
+
+        @subject = 'SQL Server Alert: New Index Created',
+
+        @body = @EmailBody,
+
+        @body_format = 'HTML';
+
+END
